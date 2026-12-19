@@ -1,0 +1,86 @@
+name: Pull request
+on:
+  pull_request:
+  workflow_dispatch:
+permissions: {} # each job opts in
+jobs:
+  general-check:
+    permissions:
+      contents: read # general-check sets none itself; this caps it
+    uses: pvarki/config-ci-library/.github/workflows/general-check.yml@1786399bf62c2b691f1e8fb9dcfc7a0be72a2846 # v0.14.1+261010
+    with:
+      run-prek: false # prek runs below, where the project's own pyrefly is installed
+  prek:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pvarki/config-ci-library/.github/actions/setup-python@1786399bf62c2b691f1e8fb9dcfc7a0be72a2846 # v0.14.1+261010
+        with:
+          python-version: "3.12"
+          uv-version: "0.11.16"
+      # The pyrefly hook is language: system: it runs the project's own pyrefly.
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: j178/prek-action@4e14d07f9231acabce116ccfca13b13dd9755ece # v3.0.0
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pvarki/config-ci-library/.github/actions/setup-python@1786399bf62c2b691f1e8fb9dcfc7a0be72a2846 # v0.14.1+261010
+        with:
+          python-version: "3.12"
+          uv-version: "0.11.16"
+      # tpp-manual's test builds a PDF with the real Typst, which CI must have: the test is skipped only off CI.
+      - name: Install Typst 0.13.1, pinned by sha256
+        env:
+          TYPST_URL: https://github.com/typst/typst/releases/download/v0.13.1/typst-x86_64-unknown-linux-musl.tar.xz
+          TYPST_SHA256: 7d214bfeffc2e585dc422d1a09d2b144969421281e8c7f5d784b65fc69b5673f # pragma: allowlist secret
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/typst.tar.xz" "$TYPST_URL"
+          echo "$TYPST_SHA256  $RUNNER_TEMP/typst.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/typst.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/typst-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Unit tests, with the coverage floor
+        run: uv run pytest
+  # The action a plugin's release workflow runs (docs/ci.md), on a zip made here: the manual must land in it.
+  manual-action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make an example TPP source zip
+        run: |
+          root="$RUNNER_TEMP/example/OpenDefenceExample"
+          mkdir -p "$root/docs/user_manual"
+          printf 'atakVersion=5.9.0\npluginVersion=1.0.0+261213\n' >"$root/gradle.properties"
+          cat >"$root/docs/user_manual/usermanual.typ" <<'TYP'
+          #import "formatting.typ": *
+          #show: userguide.with(plugin-name: "OD Example", plugin-version: "0.0.0", platform: "ATAK", platform-version: "0.0.0")
+          #tak-slide[
+          = Overview
+
+          Tap *Send* to post to the `FIRES` feed.
+          ]
+          TYP
+          (cd "$RUNNER_TEMP/example" && zip -qr ../example.zip OpenDefenceExample)
+      - uses: ./.github/actions/tpp-manual
+        with:
+          zips: ${{ runner.temp }}/example.zip
+      - name: The zip holds the manual
+        run: |
+          pdf="OpenDefenceExample/app/src/main/assets/usermanual.pdf"
+          unzip -p "$RUNNER_TEMP/example.zip" "$pdf" >"$RUNNER_TEMP/usermanual.pdf"
+          [ "$(head -c 4 "$RUNNER_TEMP/usermanual.pdf")" = "%PDF" ] || { echo "::error::$pdf is not a PDF"; exit 1; }

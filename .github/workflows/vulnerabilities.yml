@@ -1,0 +1,48 @@
+name: Vulnerabilities
+# Reusable: each plugin's vulnerabilities.yml calls it, and it scans that plugin (docs/ci.md).
+on:
+  workflow_call:
+permissions: {} # each job opts in
+jobs:
+  osv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      # osv-scanner by exact release and sha256, as the Gradle distribution is pinned.
+      OSV_URL: https://github.com/google/osv-scanner/releases/download/v2.7.0/osv-scanner_linux_amd64
+      OSV_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b # pragma: allowlist secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install osv-scanner
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" "$OSV_URL"
+          echo "$OSV_SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          # OSV's database is downloaded whole, so no package name leaves the run.
+          echo "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=$RUNNER_TEMP/osv-db" >>"$GITHUB_ENV"
+      # AGP, lint and the compilers bring their own libraries, none of them in the APK: listed, never a failure.
+      - name: What the build runs
+        run: |
+          code=0
+          "$RUNNER_TEMP/osv-scanner" scan source --offline-vulnerabilities --download-offline-databases \
+            --lockfile gradle/verification-metadata.xml --format markdown --output-file "$RUNNER_TEMP/build.md" ||
+            code=$?
+          [ "$code" -le 1 ] || exit "$code"
+          { echo "## What the build runs (never fails the run)"; cat "$RUNNER_TEMP/build.md"; } >>"$GITHUB_STEP_SUMMARY"
+      # A finding in a library the APK ships fails the run; accept one only in osv-scanner.toml.
+      - name: What the APK ships
+        run: |
+          code=0
+          "$RUNNER_TEMP/osv-scanner" scan source --config osv-scanner.toml --offline-vulnerabilities \
+            --download-offline-databases --lockfile app/gradle.lockfile --format markdown \
+            --output-file "$RUNNER_TEMP/apk.md" || code=$?
+          echo "## What the APK ships" >>"$GITHUB_STEP_SUMMARY"
+          case "$code" in
+            0 | 1) cat "$RUNNER_TEMP/apk.md" >>"$GITHUB_STEP_SUMMARY" ;;
+            128) echo "Nothing: app/gradle.lockfile locks no library." >>"$GITHUB_STEP_SUMMARY" && code=0 ;;
+          esac
+          exit "$code"

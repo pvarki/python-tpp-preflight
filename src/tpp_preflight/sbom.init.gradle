@@ -1,0 +1,28 @@
+// Stands in for TPP's SBOM step, which runs after a successful build with TPP's own init script: the CycloneDX Gradle
+// plugin goes on this init script's classpath, which dependency verification checks, and on every project, so that
+// cyclonedxBom looks up the POM of each of the plugin's dependencies, as TPP's cyclonedxTpcBom does. TPP's step also
+// looks up the POMs of the build's own plugins (the Android and Kotlin Gradle plugins, ktlint, ...), which cyclonedxBom
+// leaves out, so sbomBuildscriptPoms resolves the POM of each module on every project's buildscript classpath.
+// tpp-sbom-trust runs both, with --write-verification-metadata on a throwaway worktree, then with verification.
+initscript {
+    repositories { gradlePluginPortal() }
+    dependencies { classpath("org.cyclonedx:cyclonedx-gradle-plugin:3.4.1") }
+}
+
+allprojects { project ->
+    apply plugin: org.cyclonedx.gradle.CyclonedxPlugin
+    project.tasks.register("sbomBuildscriptPoms") {
+        doLast {
+            def classpath = project.buildscript.configurations.getByName("classpath")
+            // Only modules: a project on the classpath has no POM to look up.
+            def poms = classpath.incoming.resolutionResult.allComponents
+                .findAll { it.id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+                .collect { it.moduleVersion }
+                .collect { project.buildscript.dependencies.create("${it.group}:${it.name}:${it.version}@pom") }
+            if (poms.isEmpty()) return
+            def lookup = project.buildscript.configurations.detachedConfiguration(*poms)
+            lookup.transitive = false
+            lookup.resolve()
+        }
+    }
+}

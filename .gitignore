@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.prettier_cache
+pytest*.xml
+# The tool's working folder: baked plugin trees, the fake TAK repository built from a local SDK, certificates, logs.
+/work*/

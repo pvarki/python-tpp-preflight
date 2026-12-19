@@ -1,0 +1,150 @@
+name: Signed build
+# Reusable: each plugin's signed_build.yml calls it with contents: write, and it runs on that plugin (docs/ci.md).
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag, v<version>, with each line's TPP-signed APK attached
+        type: string
+        required: true
+permissions: {} # each job opts in
+jobs:
+  signed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # remove a refused APK, attach SHA256SUMS, publish the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      # TAK.gov's Third-Party Pipeline signs with this certificate alone.
+      TPP_SIGNER: f24a38057275fcecf67be975ab803d12f75dc23581bef69cba9eb03a15bb8c17 # pragma: allowlist secret
+    steps:
+      - name: Check the tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]] || { echo "::error::Not a release tag: $TAG"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }} # never a branch of that name
+          persist-credentials: false
+      - name: Check each line's APK, publish once all have passed
+        shell: bash # with pipefail: a failed gh call in a pipeline stops the step
+        run: |
+          version="${TAG#v}"
+          tools="${ANDROID_HOME:?}/build-tools/37.0.0"
+          export PATH="${JAVA_HOME_17_X64:?}/bin:$PATH"
+          # A tool that cannot run is this runner's fault: stop before refusal() could take it for a bad APK.
+          if ! "$tools/apksigner" version >/dev/null || ! "$tools/aapt2" version >/dev/null; then
+            echo "::error::apksigner or aapt2 cannot run from $tools"
+            exit 1
+          fi
+          package="$(sed -n 's/^ *namespace = "\([^"]*\)"$/\1/p' app/build.gradle.kts)"
+          [ -n "$package" ] || { echo "::error::app/build.gradle.kts names no namespace"; exit 1; }
+          refusal() { # why $1 is not line $2's TPP-signed APK; nothing when it is. Status 3: a tool failed, not the APK
+            local certs badging tree api
+            certs="$("$tools/apksigner" verify --print-certs "$1" 2>&1)" || {
+              grep -qE 'DOES NOT VERIFY|ApkFormatException' <<<"$certs" || { echo "apksigner failed: ${certs%%$'\n'*}"; return 3; }
+              echo "its signature does not verify"; return 0
+            }
+            [ "$(grep -o 'certificate SHA-256 digest: [0-9a-f]*' <<<"$certs" | awk '{print $NF}' | sort -u)" = "$TPP_SIGNER" ] ||
+              { echo "TPP's certificate is not its only signer"; return; }
+            badging="$("$tools/aapt2" dump badging "$1" 2>&1)" || { echo "aapt2 failed: ${badging%%$'\n'*}"; return 3; }
+            [ "$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$badging")" = "$package" ] || { echo "it is not $package"; return; }
+            [ "$(sed -n "s/^package: .* versionName='\([^']*\)'.*/\1/p" <<<"$badging")" = "$version" ] ||
+              { echo "it is not version $version"; return; }
+            ! grep -q '^application-debuggable' <<<"$badging" || { echo "it is a debug build"; return; }
+            tree="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$1")" || { echo "aapt2 failed on its manifest"; return 3; }
+            api="$(grep -A1 '="plugin-api"' <<<"$tree" | sed -n 's/.*:value([^)]*)="\([^"]*\)".*/\1/p')"
+            [[ "$api" == "com.atakmap.app@$2."* ]] || echo "it is built for ${api:-no ATAK line}, not ATAK $2"
+          }
+          release="$(gh release view "$TAG" --json assets,isPrerelease)"
+          assets="$(jq -r '.assets[].name' <<<"$release")"
+          # A run that ends short of publishing leaves no unchecked APK on a full release: it is a pre-release again.
+          published=0
+          unpublish() {
+            [ "$published" = 1 ] || [ "$(jq -r .isPrerelease <<<"$release")" = true ] && return
+            gh release edit "$TAG" --prerelease
+            ! grep -qx SHA256SUMS <<<"$assets" || gh release delete-asset "$TAG" SHA256SUMS --yes
+            echo "::warning::$TAG is a pre-release again until every line's APK passes."
+          }
+          trap unpublish EXIT
+          # The release's TPP zips name its root and its lines: <ROOT>-<version>-atak<line>.zip.
+          root="" lines=() expected=()
+          while read -r zip; do
+            stem="${zip%.zip}" line="${stem##*-atak}"
+            r="${stem%-"$version"-atak"$line"}"
+            [ -n "$r" ] || continue
+            [ "$r" != "$stem" ] || continue
+            [ -z "$root" ] || [ "$root" = "$r" ] || { echo "::error::Two roots: $root and $r"; exit 1; }
+            root="$r" lines+=("$line") expected+=("$r-$version-atak$line.apk")
+          done < <(grep '\.zip$' <<<"$assets" || true)
+          # Every line the tag releases has its zip, so none is published without its APK: the lines of
+          # gradle/atak-lines.txt (major.minor), else LINES in push_to_main.yml (major.minor.patch).
+          if [ -f gradle/atak-lines.txt ]; then
+            want="$(sed 's/#.*//' gradle/atak-lines.txt | awk 'NF { print $1 }' | sort | xargs)"
+          else
+            want="$(sed -n 's/^ *LINES: *\([0-9. ]*\).*/\1/p' .github/workflows/push_to_main.yml | xargs -n1 | sed 's/\.[0-9]*$//' | sort | xargs)"
+          fi
+          have="$(printf '%s\n' "${lines[@]}" | sort | xargs)"
+          if [ -z "$want" ] || [ "$have" != "$want" ]; then
+            echo "::error::$TAG has TPP zips for ATAK '$have', not '$want'"
+            exit 1
+          fi
+          refused=0 signed=() waiting=()
+          while read -r apk; do
+            [[ " ${expected[*]} " == *" $apk "* ]] || { echo "::error::$apk is not named for a line"; refused=1; }
+          done < <(grep -i '\.apk$' <<<"$assets" || true) # any case: an APK is checked or refused, never passed over
+          mkdir -p "$RUNNER_TEMP/apks" && cd "$RUNNER_TEMP/apks"
+          for line in "${lines[@]}"; do
+            apk="$root-$version-atak$line.apk"
+            grep -qxF "$apk" <<<"$assets" || { waiting+=("$line"); continue; }
+            gh release download "$TAG" --pattern "$apk" --clobber
+            rc=0
+            why="$(refusal "$apk" "$line")" || rc=$?
+            if [ "$rc" != 0 ]; then
+              echo "::error::Could not check $apk: $why. It stays on the release, a pre-release until it passes."
+              exit 1
+            elif [ -n "$why" ]; then
+              echo "::error::$apk: $why. Removed from the release."
+              gh release delete-asset "$TAG" "$apk" --yes
+              refused=1
+            else
+              signed+=("$apk")
+            fi
+          done
+          {
+            echo "## $TAG"
+            for apk in "${signed[@]}"; do echo "- Signed by TPP: \`$apk\`, SHA-256 \`$(sha256sum "$apk" | cut -d' ' -f1)\`"; done
+            for line in "${waiting[@]}"; do echo "- Waiting for ATAK $line: \`$root-$version-atak$line.apk\`"; done
+          } >>"$GITHUB_STEP_SUMMARY"
+          [ "$refused" = 0 ] || exit 1
+          [ "${#waiting[@]}" = 0 ] || { echo "Still a pre-release: no TPP-signed APK yet for ATAK ${waiting[*]}"; exit 0; }
+          # Publish the bytes checked here: the release's APKs are still exactly these.
+          sha256sum -- "${signed[@]}" | sort >SHA256SUMS
+          now="$(gh release view "$TAG" --json assets \
+            --jq '.assets[] | select(.name | ascii_downcase | endswith(".apk")) | "\(.digest // "" | ltrimstr("sha256:"))  \(.name)"' | sort)"
+          [ "$now" = "$(cat SHA256SUMS)" ] || { echo "::error::The release's APKs changed during the check: run it again"; exit 1; }
+          gh release upload "$TAG" SHA256SUMS --clobber
+          gh release edit "$TAG" --prerelease=false --latest=false
+          published=1
+  latest:
+    # Latest is the newest full release. One group for the whole repository runs these one at a time, so the last one
+    # sees every publish; a waiting one that a newer run replaces would have found the same.
+    needs: signed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: signed-build-latest
+    permissions:
+      contents: write # mark a release Latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Mark the newest full release Latest
+        shell: bash # with pipefail: a failed gh call in a pipeline stops the step
+        run: |
+          newest="$(gh release list --exclude-pre-releases --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' |
+            sort -V | tail -n 1)"
+          gh release edit "${newest:?no full release}" --latest

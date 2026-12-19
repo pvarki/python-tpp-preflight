@@ -1,0 +1,168 @@
+name: TPP preflight
+description: Replays the TAK.gov Third-Party Pipeline's build of an ATAK plugin, once per ATAK line (docs/ci.md)
+inputs:
+  path:
+    description: The plugin's checkout
+    default: "."
+  lines:
+    description: >-
+      ATAK lines to replay, such as "5.6.0 5.8.0" or "5.6 5.8". Empty takes the first word of each line of the
+      plugin's gradle/atak-lines.txt, else LINES from its .github/workflows/push_to_main.yml
+    default: ""
+  token:
+    description: Reads the ATAK SDK packages ghcr.io/<owner>/atak-civ-sdk-<line>. The job needs packages read
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    # Two steps, so that the build never runs under a process that was given the token: the environment a process
+    # starts with stays readable in /proc for as long as it lives, whatever it unsets.
+    - name: Fetch the ATAK SDK files
+      shell: bash
+      env:
+        CHECKOUT: ${{ inputs.path }}
+        LINES_INPUT: ${{ inputs.lines }}
+        TOKEN: ${{ inputs.token }}
+      run: |
+        set -u
+        work="$RUNNER_TEMP/tpp-preflight"
+        pins="$GITHUB_ACTION_PATH/atak-sdks.sha256"
+
+        # TPP builds on Linux x86_64.
+        if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+          echo "::error::TPP builds on Linux x86_64, and this runner is $RUNNER_OS $RUNNER_ARCH"
+          exit 1
+        fi
+        if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
+          echo "::error::tpp-preflight needs python3 3.12 or later"
+          exit 1
+        fi
+
+        # Each ATAK line (major.minor), and the one SDK release atak-sdks.sha256 names for it.
+        text="$LINES_INPUT"
+        table="$CHECKOUT/gradle/atak-lines.txt"
+        workflow="$CHECKOUT/.github/workflows/push_to_main.yml"
+        if [ -z "$text" ] && [ -f "$table" ]; then
+          text="$(sed 's/#.*//' "$table" | awk 'NF { print $1 }')"
+        fi
+        if [ -z "$text" ]; then
+          text="$(sed -n 's/^ *LINES: *\([0-9. ]*\).*/\1/p' "$workflow" 2>/dev/null || true)"
+        fi
+        read -ra wanted <<< "${text//$'\n'/ }"
+        if [ "${#wanted[@]}" -eq 0 ]; then
+          echo "::error::name the ATAK lines: the lines input, gradle/atak-lines.txt, or LINES in .github/workflows/push_to_main.yml"
+          exit 1
+        fi
+        declare -A seen=()
+        lines=()
+        releases=()
+        for item in "${wanted[@]}"; do
+          if [[ ! "$item" =~ ^([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]]; then
+            echo "::error::'$item' is not an ATAK line such as 5.6 or 5.6.0"
+            exit 1
+          fi
+          line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          if [ -n "${seen[$line]:-}" ]; then
+            continue
+          fi
+          seen[$line]=1
+          found="$(sed -n 's|^[0-9a-f]\{64\}  ATAK-CIV-\([0-9.]*\)-SDK/.*|\1|p' "$pins" | sort -u \
+            | awk -F. -v line="$line" '($1 "." $2) == line')"
+          if [ -z "$found" ] || [ "$(wc -l <<< "$found")" -ne 1 ]; then
+            names="$(tr '\n' ' ' <<< "${found:-none}")"
+            echo "::error::atak-sdks.sha256 must name one release for ATAK $line, and names $names"
+            exit 1
+          fi
+          lines+=("$line")
+          releases+=("$found")
+        done
+
+        # The SDK files, from the package: only the files the pins name, each checked against its pinned
+        # hash. A failed step leaves no SDK files behind.
+        leave() {
+          status=$?
+          docker logout ghcr.io >/dev/null 2>&1
+          if [ "$status" -ne 0 ]; then
+            rm -rf "$work/sdk"
+          fi
+        }
+        trap leave EXIT
+        printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        for i in "${!releases[@]}"; do
+          release="${releases[$i]}"
+          # One package per ATAK line, one tag per release of it: atak-civ-sdk-5.6:5.6.0.26.
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/atak-civ-sdk-${lines[$i]}:$release"
+          sdk="$work/sdk/ATAK-CIV-$release-SDK"
+          release_pins="$(grep -F "  ATAK-CIV-$release-SDK/" "$pins")"
+          mkdir -p "$sdk"
+          if ! docker pull --quiet "$image" >/dev/null; then
+            echo "::error::cannot pull $image: the job needs packages read, and the package needs this repository under"
+            echo "::error::Manage Actions access, with Read"
+            exit 1
+          fi
+          id="$(docker create "$image" none)"
+          while read -r _ pinned; do
+            docker cp "$id:/${pinned##*/}" "$sdk/${pinned##*/}"
+          done <<< "$release_pins"
+          docker rm "$id" >/dev/null
+          docker rmi "$image" >/dev/null
+          (cd "$work/sdk" && sha256sum --check --strict <<< "$release_pins")
+        done
+        docker logout ghcr.io
+
+        # What the next step reads: each line, and the folder of its SDK.
+        for i in "${!lines[@]}"; do
+          printf '%s %s\n' "${lines[$i]}" "$work/sdk/ATAK-CIV-${releases[$i]}-SDK"
+        done > "$work/sdks.txt"
+
+    - name: Replay TPP's build
+      shell: bash
+      env:
+        CHECKOUT: ${{ inputs.path }}
+      run: |
+        set -u
+        work="$RUNNER_TEMP/tpp-preflight"
+
+        lines=()
+        sdks=()
+
+        # Nothing of the SDK stays on the runner for a later step: only the build logs do.
+        finish() {
+          for line in "${lines[@]}"; do
+            if [ -f "$work/replay/$line/build.log" ]; then
+              mkdir -p "$work/logs"
+              mv "$work/replay/$line/build.log" "$work/logs/$line.log"
+            fi
+          done
+          rm -rf "$work/sdk" "$work/sdks.txt" "$work/replay" "$work/android-sdk"
+        }
+        trap finish EXIT
+
+        # TPP builds with JDK 17, which the runner image carries.
+        export JAVA_HOME="${JAVA_HOME_17_X64:?the runner has no JDK 17}"
+
+        while read -r line sdk; do
+          lines+=("$line")
+          sdks+=(--sdk "$sdk")
+        done < "$work/sdks.txt"
+
+        # A fresh Android SDK with only the licences: AGP installs what the build asks for, as on TPP's hosts.
+        android="$work/android-sdk"
+        mkdir -p "$android"
+        cp -R "${ANDROID_HOME:?the runner has no Android SDK}/licenses" "$android/"
+        export ANDROID_HOME="$android"
+        unset ANDROID_SDK_ROOT
+
+        # --clean: each line's files but its logs go when its replay ends, so the lines take the disk one at a time.
+        if PYTHONPATH="$GITHUB_ACTION_PATH/src" PYTHONSAFEPATH=1 \
+          python3 -m tpp_preflight.cli "$CHECKOUT" --work "$work/replay" --clean "${sdks[@]}"; then
+          exit 0
+        fi
+        for line in "${lines[@]}"; do
+          if [ -f "$work/replay/$line/build.log" ]; then
+            echo "::group::ATAK $line, the end of build.log"
+            tail -n 80 "$work/replay/$line/build.log"
+            echo "::endgroup::"
+          fi
+        done
+        exit 1
